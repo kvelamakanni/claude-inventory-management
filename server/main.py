@@ -1,6 +1,7 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
+from datetime import datetime, timedelta
 from pydantic import BaseModel
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
 
@@ -13,6 +14,25 @@ QUARTER_MAP = {
     'Q3-2025': ['2025-07', '2025-08', '2025-09'],
     'Q4-2025': ['2025-10', '2025-11', '2025-12']
 }
+
+# Per-category delivery lead times (days) for restocking orders. A restocking
+# order spans multiple categories, so its overall lead time is the longest of
+# its items' category lead times (longest-pole — the order isn't complete until
+# the slowest item arrives). Categories not listed fall back to the default.
+LEAD_TIME_BY_CATEGORY = {
+    "Circuit Boards": 21,
+    "Sensors": 14,
+    "Controllers": 21,
+    "Power Supplies": 18,
+    "Actuators": 25,
+    "Components": 21,
+    "Bearings": 28,
+    "Gaskets": 14,
+    "Motors": 30,
+    "Filters": 10,
+    "Valves": 18,
+}
+DEFAULT_LEAD_TIME_DAYS = 14
 
 def filter_by_month(items: list, month: Optional[str]) -> list:
     """Filter items by month/quarter based on order_date field"""
@@ -80,6 +100,8 @@ class Order(BaseModel):
     actual_delivery: Optional[str] = None
     warehouse: Optional[str] = None
     category: Optional[str] = None
+    # Set only for submitted restocking orders; existing orders leave it null.
+    lead_time_days: Optional[int] = None
 
 class DemandForecast(BaseModel):
     id: str
@@ -89,6 +111,11 @@ class DemandForecast(BaseModel):
     forecasted_demand: int
     trend: str
     period: str
+    # Fields below drive the Restocking tab's budget recommendations:
+    # shortfall = forecasted_demand - quantity_on_hand, costed at unit_cost.
+    category: Optional[str] = None
+    quantity_on_hand: Optional[int] = None
+    unit_cost: Optional[float] = None
 
 class BacklogItem(BaseModel):
     id: str
@@ -119,6 +146,16 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+class RestockingOrderItem(BaseModel):
+    sku: str
+    name: str
+    quantity: int
+    unit_price: float
+
+class CreateRestockingOrderRequest(BaseModel):
+    items: List[RestockingOrderItem]
+    budget: float
 
 # API endpoints
 @app.get("/")
@@ -160,6 +197,57 @@ def get_order(order_id: str):
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     return order
+
+@app.post("/api/restocking-orders", response_model=Order)
+def create_restocking_order(request: CreateRestockingOrderRequest):
+    """Create a restocking order from budget-based recommendations.
+
+    Appends a new order (status 'Submitted') to the in-memory orders list so
+    it surfaces on the Orders tab via GET /api/orders. Not persisted across
+    server restarts, consistent with the app's mock-data design.
+    """
+    if not request.items:
+        raise HTTPException(status_code=400, detail="Restocking order must contain at least one item")
+
+    # Resolve each SKU's category (demand forecast first, then inventory) so we
+    # can derive a realistic per-category lead time.
+    category_by_sku = {f["item_sku"]: f.get("category") for f in demand_forecasts}
+    category_by_sku.update({i["sku"]: i.get("category") for i in inventory_items if i["sku"] not in category_by_sku})
+
+    # Order lead time is the longest of its items' category lead times: the
+    # order isn't fully delivered until the slowest item arrives.
+    lead_time_days = max(
+        LEAD_TIME_BY_CATEGORY.get(category_by_sku.get(item.sku), DEFAULT_LEAD_TIME_DAYS)
+        for item in request.items
+    )
+
+    order_date = datetime.now()
+    expected_delivery = order_date + timedelta(days=lead_time_days)
+
+    # Generate sequential id and a restocking-specific order number (RST-YYYY-NNNN).
+    next_id = str(max((int(o["id"]) for o in orders if o["id"].isdigit()), default=0) + 1)
+    restock_count = sum(1 for o in orders if o.get("order_number", "").startswith("RST-"))
+    order_number = f"RST-{order_date.year}-{restock_count + 1:04d}"
+
+    total_value = round(sum(item.quantity * item.unit_price for item in request.items), 2)
+
+    new_order = {
+        "id": next_id,
+        "order_number": order_number,
+        "customer": "Internal Restocking",
+        "items": [item.model_dump() for item in request.items],
+        "status": "Submitted",
+        "order_date": order_date.isoformat(),
+        "expected_delivery": expected_delivery.isoformat(),
+        "total_value": total_value,
+        "actual_delivery": None,
+        "warehouse": None,
+        "category": None,
+        "lead_time_days": lead_time_days,
+    }
+
+    orders.append(new_order)
+    return new_order
 
 @app.get("/api/demand", response_model=List[DemandForecast])
 def get_demand_forecasts():
